@@ -1,5 +1,26 @@
 # Changelog
 
+## 3d-deburr 0.6.7 (2026-12-01)
+
+Wavy and sloped edges now get an even break. PhysCAD 0.9.25 lets a Path toolpath follow a list of tool positions, so the toolpath the plugin makes now follows the positions it works out for an even width, instead of running the tool at one depth. On the wavy test part the break on every wavy edge now comes out within a few ten-thousandths of an inch of the width asked. Edges that meet end to end are cut in one go, so the tool no longer lifts at each corner of a pocket rim. An edge that can only be cut in places, for example where the tool would rub a post standing next to it, is now cut where it can be and the rest is left out, instead of the whole edge being dropped. Wall clear now also keeps the tool's shank and holder that far from every wall (0.004" by default).
+
+The plugin now picks the tool itself. With Tool on Auto it tries each chamfer mill and spot drill in the library on the wavy edges and uses the one that cuts the most of them cleanly, preferring one the setup already uses. The panel says which tool it chose and why. The Tool box is now a list of the library's chamfer mills and spot drills. If no tool can do the job, an orange warning in the panel and a pop-up say so. With Skip chamfered off, chamfers already drawn on the model are cut to their drawn size.
+
+Problem edges are now drawn red on the part. Arrows below the message zoom to each one in turn and say where it is and why it is a problem. Leaving CAM closes the panel straight away. After Deburr, and when clicking from one toolpath to another, the orange edge highlight no longer lingers, and the edges of a toolpath you click are no longer taken as edges you picked.
+
+- Even-width toolpath: `PATH_POINTS` is on. `makePathOps` passes `points` (from `joinChains`), `source` edges and `allowedCut` (deepest tip offset + 0.02 mm) to `cam.op.trace`. Picked edges with no even positions get a second, one-depth Path toolpath. Passes > 1 don't apply to the even-width Path.
+- Edge joining: `joinChains` joins 3D edges whose ends meet (within 0.01 mm) into one chain, turning edges round as needed. Pocket rim: one plunge, one loop, simulation clean.
+- Partial edges: `classifyEdge` keeps a reason per point; `cutCheck` returns a reason per point (now checked against nearby faces at every point, ~2 mm apart); `checkEven` cuts only the good stretches (`runsOf`, pieces under 1 mm dropped) and lists the edge as partly cut, so it shows red.
+- Shank and holder clearance: they must clear every face by Wall clear (`clearNow`, default 0.1016 mm = 0.004"; was 0.02 mm allowed inside). Wall clear also still sets the level edges' 2D Chamfer clearance.
+- An open edge's two end points no longer count when measuring the break (a face often ends there too, which made a good edge read as uneven).
+- Auto tool choice: `chooseTool` tries tools best-first (in this setup, has a tool number, cone reach at least 2x the width, larger) and stops at the first that cuts every wavy edge. `toolWhy` explains the choice. New command `toolChoices` fills the Tool list.
+- Drawn chamfers (Skip chamfered off): `drawnChamfers` measures each drawn chamfer on a level edge and Deburr cuts it with one 2D Chamfer per size, named `<setup#>-<NN> Chamfer`. Others, or ones whose angle or size doesn't suit the tool, are problem edges. Edges on a face with no size are skipped.
+- Problem edges: drawn red with `view.highlight`; `showLeftOut` takes an `index` to zoom to one edge and returns where it is, what it is and why. The red clears whenever the record is forgotten.
+- Panel: Exit CAM closes it on PhysCAD's `workspaceChanged` event; the 2-second check is gone (buttons re-check when the mouse enters the panel). Pick mode is on by default and works only while the panel is open; closing the panel drops the picks.
+- Selection: after Deburr the selection is cleared, and for 2 seconds any selection PhysCAD makes by itself is cleared too. A selection that equals one toolpath's edges is not taken as picks (`isToolpathEdges`). Exclude picked unpicks the edges it excludes.
+- Default width is now 0.010" (0.254 mm); saved panels with the old 0.25 mm and Wall clear 0 move to the new defaults.
+- Tested in PhysCAD on the wavy test part: 16 edges (5 level, 11 wavy) cut 0.121–0.129 mm wide for 0.127 mm asked; Preview then Deburr leaves nothing selected; clicking between the two toolpaths leaves no orange (confirmed on screen).
+
 ## 3d-deburr 0.6.6 (2026-11-25)
 
 The plugin is now built as if PhysCAD could already follow the tool path it works out, so it is ready the day PhysCAD adds that. For every wavy or sloped edge it works out where the tool must be at each point to cut a break of one even width, and checks the edge on that path: whether the tool fits, whether it would hit a nearby face, and now also whether the tool's shank or holder would hit the part. Sharp corners partway along an edge are handled too. Edges that even that path could not cut cleanly are left out. The toolpath it actually makes is still a stand-in at one depth, because that is all PhysCAD can follow today, so the break on wavy edges stays uneven until PhysCAD's update.
