@@ -14,6 +14,8 @@ See [CHANGELOG.md](CHANGELOG.md) for what changed in each version.
 
 **How.** A cone-shaped tool at one fixed depth only cuts an even width where the edge is level and the faces beside it are a flat top and a straight wall. So level edges get a 2D Chamfer toolpath, and every other edge gets a Path toolpath that follows tool positions the plugin works out point by point: up, down and a little sideways as the edge changes, so the break stays the same width. On the wavy test part, 0.005" asked comes out 0.0048" to 0.0051".
 
+**Needs PhysCAD 0.9.25 or later.** That version lets a Path toolpath follow a list of tool positions, which is what lets the plugin keep the break one even width on wavy and sloped edges. It also added the red highlighting the plugin uses to show problem edges, and the signal that closes the panel when you leave CAM.
+
 **What it does.**
 
 - Finds every sharp outside edge on the part by itself, on any kind of surface: flat, wavy or sloped.
