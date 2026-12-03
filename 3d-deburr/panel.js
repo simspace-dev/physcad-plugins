@@ -3,7 +3,7 @@ const width = $("width"), passes = $("passes"), tool = $("tool"), angle = $("ang
 const skipModeled = $("skipModeled"), skipHoles = $("skipHoles"), holeMin = $("holeMin"), holeMax = $("holeMax");
 const status = $("status"), excludedNote = $("excludedNote");
 
-// Tool list: Auto, then the library's chamfer mills and spot drills (this setup's first).
+// Tool list: Auto, then the library's chamfer mills, spot drills and ball end mills (this setup's first).
 let savedTool = "";
 function pickSavedTool() {
   if (!savedTool) return;
@@ -35,18 +35,24 @@ async function loadTools() {
 tool.addEventListener("change", () => { savedTool = tool.value; tool.title = tool.options[tool.selectedIndex].text; });
 
 // Remember the panel's settings between sessions.
-const SAVED = ["width", "passes", "angle", "holeMin", "holeMax", "wallClear", "tolerance"];
+const SAVED = ["width", "passes", "angle", "holeMin", "holeMax", "wallClear", "tolerance", "rampAngle", "leadRadius"];
+const entry = $("entry"), rampAngle = $("rampAngle");
+const showRamp = () => { rampAngle.disabled = entry.value !== "ramp"; };
+entry.addEventListener("change", showRamp);
+showRamp();
 physcad.storage.get("panel").then((v) => {
   if (!v) return;
   for (const k of SAVED) if (typeof v[k] === "number") $(k).value = v[k];
   if (v.width === 0.25) width.value = 0.254;   // the old default (0.25 mm) becomes 0.010"
   if (!v.clearV2) { if (v.wallClear === 0) $("wallClear").value = 0.1016; }   // the old default (0) becomes 0.004"
+  if (!v.leadV2) { if (!v.leadRadius) $("leadRadius").value = 0.762; }   // a lead radius saved before the 0.030" default becomes 0.030"
   if (typeof v.tool === "string") { savedTool = v.tool; pickSavedTool(); }
+  if (v.entry === "plunge" || v.entry === "ramp") { entry.value = v.entry; showRamp(); }
   if (typeof v.skipModeled === "boolean") skipModeled.checked = v.skipModeled;
   if (typeof v.skipHoles === "boolean") skipHoles.checked = v.skipHoles;
 });
 function save() {
-  const v = { tool: tool.value, skipModeled: skipModeled.checked, skipHoles: skipHoles.checked, clearV2: true };
+  const v = { tool: tool.value, entry: entry.value, skipModeled: skipModeled.checked, skipHoles: skipHoles.checked, clearV2: true, leadV2: true };
   for (const k of SAVED) v[k] = Number($(k).value);
   return physcad.storage.set("panel", v);
 }
@@ -56,7 +62,7 @@ function toolArg() {
   return t ? { tool: t } : {};
 }
 const toolOpts = () => ({ width: Number(width.value), tolerance: Number($("tolerance").value), ...toolArg() });
-const common = () => ({ ...toolOpts(), passes: Math.round(Number(passes.value)) });
+const common = () => ({ ...toolOpts(), passes: Math.round(Number(passes.value)), entry: entry.value, rampAngle: Number(rampAngle.value), leadRadius: Number($("leadRadius").value) });
 const findOpts = () => ({
   minAngle: Number(angle.value),
   skipModeled: skipModeled.checked,

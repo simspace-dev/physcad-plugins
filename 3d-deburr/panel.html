@@ -35,7 +35,15 @@
 </div>
 <div class="pair">
   <div class="prop"><label title="How far the cut width on a wavy or sloped edge may differ from Width, in percent, before that edge is left out. Smaller is stricter.">Tolerance %</label><pc-number id="tolerance" kind="count" value="20" min="1" max="500" step="1"></pc-number></div>
-  <div class="prop"><label title="The tool to cut the chamfer with: the chamfer mills and spot drills in your tool library, the ones this setup already uses first. Auto tries each one that can cut the width on the wavy edges and uses the one that cuts the most of them cleanly. The message below names the tool chosen.">Tool</label><select id="tool"><option value="">Auto</option></select></div>
+  <div class="prop"><label title="The tool to cut the chamfer with: the chamfer mills, spot drills and ball end mills in your tool library, the ones this setup already uses first. A ball end mill (a round-tipped tool) cuts every edge with a Path toolpath, level ones too, and can't cut chamfers drawn on the model. Auto tries each one that can cut the width on the wavy edges, pointed tools first, and uses the one that cuts the most of them cleanly. The message below names the tool chosen.">Tool</label><select id="tool"><option value="">Auto</option></select></div>
+</div>
+
+<div class="pair">
+  <div class="prop"><label title="How the tool goes down into each cut. Plunge: straight down. Ramp: down at a slant along the cut, at Ramp angle, which is gentler on a small tool.">Entry</label><select id="entry"><option value="plunge">Plunge</option><option value="ramp">Ramp</option></select></div>
+  <div class="prop"><label title="With Entry set to Ramp: how steeply the tool slants down along the cut. Smaller is gentler.">Ramp angle</label><pc-number id="rampAngle" kind="angle" value="5" min="0.5" max="45" step="0.5"></pc-number></div>
+</div>
+<div class="pair">
+  <div class="prop"><label title="A curved move into and out of each cut, from the side away from the part, so the tool doesn't start and stop right on the edge. A closed loop also runs on past its start by this much. A lead that would hit the part is made smaller or left out. 0 = none.">Lead radius</label><pc-number id="leadRadius" kind="length" value="0.762" min="0"></pc-number></div>
 </div>
 
 <p class="note"><b>Which edges:</b> every sharp edge, unless you pick some.</p>
@@ -48,7 +56,7 @@
   <div class="prop"><label title="Largest hole size to skip. 0 means any size. You can type a unit, e.g. 8 mm.">Hole max</label><pc-number id="holeMax" kind="length" value="10" min="0"></pc-number></div>
 </div>
 <div class="checks">
-  <label title="On: leave out edges that already have a small chamfer or round drawn on the model. Off: cut each drawn chamfer to its drawn size (a Chamfer toolpath per size); drawn rounds are still left out."><input id="skipModeled" type="checkbox" checked><span>Skip chamfered</span></label>
+  <label title="On: a chamfer drawn on the model is cut to its drawn size (a Chamfer toolpath per size), unless a toolpath already in this setup cuts it: a 2D Chamfer on its edge, or a spot drill or countersink on its hole that is wide enough. Off: every drawn chamfer is cut, even one already cut. Drawn rounds are always left out."><input id="skipModeled" type="checkbox" checked><span>Skip chamfers already cut</span></label>
   <label title="Leave out the edges of holes whose size is between Hole min and Hole max (e.g. tapped holes). With Hole max at 0, every hole from Hole min up is left out."><input id="skipHoles" type="checkbox"><span>Skip holes</span></label>
 </div>
 <div class="actions">

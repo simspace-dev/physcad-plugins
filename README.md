@@ -4,7 +4,7 @@ Plugins for [PhysCAD](https://physcad.io), one folder per plugin.
 
 | Plugin | Version | What it does |
 |---|---|---|
-| [3d-deburr](3d-deburr/) | 0.6.7 | Breaks the sharp edges on 3D parts (including wavy and sloped edges) by adding chamfer toolpaths in CAM. Finds the edges itself or deburrs the ones you pick, chooses the tool, and cuts wavy and sloped edges at one even width. Needs PhysCAD 0.9.25 or later. Work in progress: being tested on real parts. |
+| [3d-deburr](3d-deburr/) | 0.6.8 | Breaks the sharp edges on 3D parts (including wavy and sloped edges) by adding chamfer toolpaths in CAM. Finds the edges itself or deburrs the ones you pick, chooses the tool (chamfer mill, spot drill or ball end mill), cuts wavy and sloped edges at one even width, eases the tool in and out of each cut, and cuts chamfers drawn on the model that no other toolpath cuts. Needs PhysCAD 0.9.25 or later. Work in progress: being tested on real parts. |
 
 See [CHANGELOG.md](CHANGELOG.md) for what changed in each version.
 

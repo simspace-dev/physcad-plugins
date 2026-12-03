@@ -1,4 +1,4 @@
-// 3D Deburr (3-axis, version 0.6.6)
+// 3D Deburr (3-axis, version 0.6.8)
 // Finds sharp, outside (convex) edges on the open CAM setup's part that a tool coming down the
 // setup's Z axis can reach, on any kind of surface, checked at points all along each edge. Level
 // edges (a flat top over a vertical wall) get one 2D Chamfer operation; wavy or sloped (3D)
@@ -348,6 +348,7 @@ const REASONS = {
   drawnShape: "a drawn chamfer that isn't on a flat top over an upright wall (not cut yet)",
   drawnAngle: "a drawn chamfer at a different angle from the tool's cone",
   drawnBig: "a drawn chamfer too wide for the tool's cone",
+  drawnBall: "a drawn chamfer, which a ball end mill can't cut flat (pick a chamfer mill to cut it)",
   partShape: "only short pieces of it can be deburred from above",
 };
 const CHECK_SAMPLES = 60;   // most points checked per edge
@@ -359,7 +360,9 @@ const NEAR_FACES_MAX = 200;   // most faces asked about per edge
 
 // offsets: where the tip is at each of d.pts, as tip minus edge point (default: `width` straight
 // below the edge everywhere, as the Path op on edges cuts today).
-async function cutCheck(body, key, d, tool, width, zAxis, offsets) {
+// friends: faces of other edges being cut that meet this one end to end (see cornerFriends):
+// the break carries on round the corner onto them, so the tool may cut them like its own faces.
+async function cutCheck(body, key, d, tool, width, zAxis, offsets, friends = []) {
   const sh = toolShape(tool), n = d.pts.length;
   const off = offsets || d.pts.map(() => scale(zAxis, -width));
   const offAt = offsetAlong(d, off, zAxis);
@@ -461,7 +464,7 @@ async function cutCheck(body, key, d, tool, width, zAxis, offsets) {
   };
   const cutA = await faceCut(d.faces[0], d.intoA);
   const cutB = await faceCut(d.faces[1], d.intoB);
-  const hits = await nearFaceHits(body, d, idx, sh, off, zAxis);
+  const hits = await nearFaceHits(body, d, idx, sh, off, zAxis, friends);
 
   const count = { steep: 0, notch: 0, digs: 0 }, at = {};
   const perIdx = idx.map(() => ({ why: null, w: null }));      // each point checked: why it fails, the width cut
@@ -516,8 +519,11 @@ async function cutCheck(body, key, d, tool, width, zAxis, offsets) {
 
 // Faces near the edge that end up inside the tool, anywhere up its length: the cutting end, the
 // shank or the holder. Points up the tool's axis are dropped onto each nearby face; a face point
-// inside the tool there is a hit. (At the cutting end the faces are let in as far as the edge
-// break goes; nothing may touch the shank or the holder.) Each hit: { face, part, at }.
+// inside the tool there is a hit. Only the edge's own two faces (and `friends`, the faces of
+// edges it meets end to end that are cut too) may come into the cutting end, as far as the edge
+// break goes. Every other face must stay Wall clear away from the whole tool, its point included
+// (Chris, 2026-12-01: "the clearance has to be observed on all axes"; the tip dug into the post
+// pad's floor where the pad's rim runs down to it). Each hit: { face, part, at }.
 // The shank and holder must stay the panel's Wall clear away from every face (Chris,
 // 2026-12-01, like Fusion's chamfer clearance): a shank that just touches a wall (the test
 // part's post, 1/16" behind an edge, with a 1/8" tool) rubs it in practice. Set by findEdges and
@@ -525,7 +531,8 @@ async function cutCheck(body, key, d, tool, width, zAxis, offsets) {
 const DEFAULT_CLEAR = 0.1016;   // mm (0.004")
 let clearNow = DEFAULT_CLEAR;
 const HIT_MAX = 150;        // most points per edge checked against nearby faces
-async function nearFaceHits(body, d, idx, sh, off, zAxis) {
+async function nearFaceHits(body, d, idx, sh, off, zAxis, friends = []) {
+  const cutOn = new Set([...d.faces, ...friends]);
   const heights = [0.05, 0.12, 0.25, 0.45, 0.7, 1].map((f) => f * sh.low);
   for (let h = sh.low; ;) {
     h += Math.max(1, Math.min(5, sh.at(h).r));
@@ -584,7 +591,7 @@ async function nearFaceHits(body, d, idx, sh, off, zAxis) {
       const q = r.points[j].point, tip = tips[k];
       const hq = dot(sub(q, tip), zAxis), part = hq < sh.cut ? "cutter" : sh.at(hq).part;
       if (part === "none") continue;
-      if (margin(q, tip, zAxis, sh) > (part === "cutter" ? allowed : -clearNow)) {
+      if (margin(q, tip, zAxis, sh) > (part === "cutter" && cutOn.has(face.name) ? allowed : -clearNow)) {
         hitOwner.add(k);
         hits.push({ face: face.name, part, at: q.map((x) => Math.round(x * 100) / 100), i: at[k] });
       }
@@ -746,12 +753,41 @@ async function drawnChamfers(body, b, facesByName, widths, zAxis) {
     const leg = await legBetween(body, top, bottom, zAxis);
     const depth = heights(top)[0] - heights(bottom)[0];
     if (!(leg > 1e-3) || !(depth > 1e-3)) { problem(); continue; }
-    out.items.push({ body, edge: top.key, kind: "chamfer", width: Math.round(leg * 1e4) / 1e4, slope: Math.round(deg(Math.atan2(depth, leg)) * 10) / 10, length: Math.round((top.length || 0) * 100) / 100 });
+    const wall = other(bottom), hole = wall && wall.surface === "cylinder" && wall.internal && wall.radius > 0 ? wall : null;
+    out.items.push({ body, edge: top.key, kind: "chamfer", width: Math.round(leg * 1e4) / 1e4, slope: Math.round(deg(Math.atan2(depth, leg)) * 10) / 10, length: Math.round((top.length || 0) * 100) / 100,
+      edges: es.map((e) => e.key), hole: hole ? { face: hole.name, dia: 2 * hole.radius, top: 2 * (hole.radius + leg) } : null });
   }
   return out;
 }
+// Skip chamfers already cut (Chris, 2026-12-02): with the box ticked, a drawn chamfer is left out
+// only when a toolpath already in the setup cuts it; the rest are cut (a chamfer drawn on the
+// model is only a drawing until something cuts it: the 1/2" hole's went uncut). It counts as
+// cut when (1) a 2D Chamfer already picks one of its edges, or (2) a drilling toolpath on its
+// hole (spot drill, countersink, ...) is wide enough where it enters the part: tool diameter, or
+// for a fixed depth 2 x depth x tan(point angle / 2), whichever is less, at least the chamfer's
+// outside diameter (less 0.002"), and its point angle the chamfer's slope (within 2 degrees: a
+// 142-degree spot drill leaves most of a 45-degree chamfer). Returns the toolpath's name, else null.
+const CUT_TOL = 0.05;   // mm
+function cutByOp(item, info) {
+  const ops = (info.setup && info.setup.operations) || [], tools = info.tools || {};
+  const mine = new Set(item.edges || [item.edge]);
+  for (const o of ops) {
+    if (o.suppressed) continue;
+    const g = o.geometry || {};
+    if (o.type === "chamfer" && (g.edges || []).some((e) => e.body === item.body && mine.has(e.edge))) return o.name;
+    if (!item.hole || !(g.faces || []).some((f) => f.body === item.body && f.face === item.hole.face)) continue;
+    const t = typeof o.tool === "string" ? tools[o.tool] : o.tool;
+    if (!t || !(t.diameter > 0) || !(t.tipAngle > 0)) continue;
+    if (Math.abs(90 - t.tipAngle / 2 - item.slope) > 2) continue;   // its cone isn't the chamfer's slope: it leaves some or cuts too much
+    let dia = t.diameter;
+    if (o.depthMode === "fixed" && t.tipAngle > 0 && o.depth > 0) dia = Math.min(dia, 2 * o.depth * Math.tan((t.tipAngle / 2) * Math.PI / 180));
+    if (dia >= item.hole.top - CUT_TOL) return o.name;
+  }
+  return null;
+}
 // A drawn chamfer the chosen tool can't cut to its drawn shape: its reason key, else null.
 function drawnProblem(item, t) {
+  if (t && isBall(t)) return "drawnBall";
   if (!t || !isPointed(t)) return null;
   const flank = 90 - (t.tipAngle || 90) / 2;   // the cone's side, degrees from flat
   if (Math.abs(item.slope - flank) > 2) return "drawnAngle";
@@ -888,11 +924,28 @@ function runsOf(d, bad) {
   return runs.filter((r) => span(r) >= MIN_RUN).map(([a, b]) => [A[a], A[b]]);
 }
 const BAD_ORDER = ["shank", "hit", "steep", "size", "notch", "digs", "shape"];
+// For each 3D edge to check: the faces of the other edges being cut that meet it end to end
+// (within JOIN_TOL). At such a corner the break carries on onto the next edge's faces, so the
+// tool may cut into them there; any other face must stay clear (nearFaceHits). cands: every
+// edge being cut, { body, key, d }. Sets j.friends (sorted face names) on each job.
+function cornerFriends(jobs, cands) {
+  const ends = (d) => (d.closed || !d.dense || !d.dense.length ? [] : [d.dense[0].p, d.dense[d.dense.length - 1].p]);
+  const near = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]) <= JOIN_TOL;
+  for (const j of jobs) {
+    const mine = ends(j.d), own = new Set(j.d.faces), out = new Set();
+    if (mine.length) for (const c of cands) {
+      if (c.body !== j.body || c.key === j.key) continue;
+      if (!ends(c.d).some((p) => mine.some((q) => near(p, q)))) continue;
+      for (const f of c.d.faces) if (!own.has(f)) out.add(f);
+    }
+    j.friends = [...out].sort();
+  }
+}
 // One 3D edge, checked on its even-width tool positions. Returns { g, why, partial, runs }:
 // cutCheck's answer, why the edge must be left out (null: it is cut, all or partly), and, for an
 // edge cut only partly, partial { why, reason, skipped mm } and the stretches cut.
-async function checkEven(cache, body, key, d, tool, width, tolerance, zAxis) {
-  const k = `${key} even ${isBall(tool) ? "ball" : tool.tipAngle || 90} ${tool.diameter || 6} ${width} clear ${clearNow}`;
+async function checkEven(cache, body, key, d, tool, width, tolerance, zAxis, friends = []) {
+  const k = `${key} even ${isBall(tool) ? "ball" : tool.tipAngle || 90} ${tool.diameter || 6} ${width} clear ${clearNow} with ${friends.join(",")}`;
   const pre = d.bad || [];
   let v = cache.cut.get(k);
   if (!v) {
@@ -904,7 +957,7 @@ async function checkEven(cache, body, key, d, tool, width, tolerance, zAxis) {
     } else {
       // Where no position works, borrow the nearest one that does (those points aren't cut).
       const offs = r.map((x, i) => x.offset || r[good.reduce((a, b) => (Math.abs(b - i) < Math.abs(a - i) ? b : a))].offset);
-      v = { g: await cutCheck(body, key, d, tool, width, zAxis, offs), offs, noPos: r.map((x) => !x.offset) };
+      v = { g: await cutCheck(body, key, d, tool, width, zAxis, offs, friends), offs, noPos: r.map((x) => !x.offset) };
     }
     cache.cut.set(k, v);
   }
@@ -913,26 +966,48 @@ async function checkEven(cache, body, key, d, tool, width, tolerance, zAxis) {
   const g = v.g;
   const bad = d.pts.map((_, i) => (pre[i] ? "shape" : v.noPos[i] ? (isBall(tool) ? "size" : "steep") : g.why[i]));
   const runs = runsOf(d, bad);
+  // clash: the tool would hit a face it isn't cutting somewhere on the edge (checkLevel uses it).
+  const clash = bad.includes("shank") ? "shank" : bad.includes("hit") ? "hit" : null;
   if (!runs) {
-    evenPaths.set(id, { d, offs: v.offs, runs: null });
+    evenPaths.set(id, { d, offs: v.offs, runs: null, friends });
     const why = verdict(g, width, tolerance);
-    return { g, why, at: why ? g.at[why === "uneven" ? "widest" : why] : null };
+    return { g, why, clash, at: why ? g.at[why === "uneven" ? "widest" : why] : null };
   }
   const worst = BAD_ORDER.find((w) => bad.includes(w));
   const firstBad = bad.findIndex((x) => x === worst);
   const at = d.pts[firstBad].map((x) => Math.round(x * 100) / 100);
-  if (!runs.length) { evenPaths.delete(id); return { g, why: worst === "shape" ? "partShape" : worst, at, reason: worst === "shape" ? d.partReason : null }; }
+  if (!runs.length) { evenPaths.delete(id); return { g, why: worst === "shape" ? "partShape" : worst, clash, at, reason: worst === "shape" ? d.partReason : null }; }
   // Cut in places: the width is judged on the stretches cut.
   const inRun = (x) => runs.some(([a, b]) => (b >= a ? x >= a - 1e-6 && x <= b + 1e-6 : x >= a - 1e-6 || x <= b + 1e-6));
   const ws = g.wAt.filter((w, i) => w !== null && inRun(d.arc[i]));
   const width2 = ws.length ? [r3(Math.min(...ws)), r3(Math.max(...ws))] : g.width;
   const g2 = { ...g, steep: 0, notch: 0, digs: 0, hits: [], width: width2 };
   const why = verdict(g2, width, tolerance);
-  if (why) { evenPaths.delete(id); return { g: g2, why, at: g2.at.widest }; }
-  evenPaths.set(id, { d, offs: v.offs, runs });
+  if (why) { evenPaths.delete(id); return { g: g2, why, clash, at: g2.at.widest }; }
+  evenPaths.set(id, { d, offs: v.offs, runs, friends });
   const kept = runs.reduce((s, [a, b]) => s + (b >= a ? b - a : d.length - a + b), 0);
   const reason = worst === "shape" ? (d.partReason || "the edge's shape") : REASONS[worst];
-  return { g: g2, why: null, partial: { why: worst, reason, skipped: Math.max(0, d.length - kept), at }, runs };
+  return { g: g2, why: null, clash, partial: { why: worst, reason, skipped: Math.max(0, d.length - kept), at }, runs };
+}
+
+// A level edge (2D Chamfer) checked for clearance only (Chris, 2026-12-01: 1-17 Deburr gouged
+// the boss; PhysCAD's 2D Chamfer keeps its Wall clear only from the edge's own wall, not from a
+// boss or wall nearby). It is checked on the same tool positions as a 3D edge, but only a clash
+// (the cutting end, shank or holder inside a face it isn't cutting, or within Wall clear of it)
+// counts. Returns null: fine, cut it with the 2D Chamfer; { why, at }: leave it out; { partial }:
+// cut only the stretches that clear, by the Path op (j.item.kind becomes "3d").
+async function checkLevel(j, tool, width, tolerance, zAxis) {
+  const v = await checkEven(j.cache, j.body, j.key, j.d, tool, width, tolerance, zAxis, j.friends);
+  if (isBall(tool)) {
+    // A ball can't run a 2D Chamfer: the level edge is cut like a wavy one, by the Path op.
+    j.item.kind = "3d";
+    if (v.why) return { why: v.why, at: v.at };
+    return v.partial ? { partial: v.partial } : null;
+  }
+  if (!v.clash) { evenPaths.delete(edgeId(j.body, j.key)); return null; }
+  if (v.partial) { j.item.kind = "3d"; return { partial: v.partial }; }
+  const why = v.why === "hit" || v.why === "shank" ? v.why : v.clash;
+  return { why, at: v.at };
 }
 
 async function findEdges({ minAngle = DEFAULT_MIN_ANGLE, exclude, skipHoles = false, holeMin = 0, holeMax = 10, skipModeled = true, width = DEFAULT_WIDTH, tool, tolerance = DEFAULT_TOL, wallClear = DEFAULT_CLEAR } = {}, ctx) {
@@ -953,7 +1028,7 @@ async function findEdges({ minAngle = DEFAULT_MIN_ANGLE, exclude, skipHoles = fa
   // The tool the Path op would use, for the check of 3D edges (not pointed: no check). It is
   // chosen after the edges are known, so Auto can pick the tool that cuts the most of them.
   let t = null, checkTool = null, check = "on", toolWhy = null;
-  const found = [], skipped = {}, flagged = [], partial = [], sigs = {}, pending = [], drawnItems = [];
+  const found = [], skipped = {}, flagged = [], partial = [], sigs = {}, pending = [], levelJobs = [], drawnItems = [], cands = [];
   let reused = 0;
   const skip = (why) => { skipped[why] = (skipped[why] || 0) + 1; };
   progress(ctx, 0, "Reading the part");
@@ -966,10 +1041,12 @@ async function findEdges({ minAngle = DEFAULT_MIN_ANGLE, exclude, skipHoles = fa
     for (const f of b.faces || []) facesByName[f.name] = f;
     const widths = faceWidths(b);
     const cache = cacheFor(body, b, zAxis);
-    const drawn = skipModeled ? null : await drawnChamfers(body, b, facesByName, widths, zAxis);
+    const drawn = await drawnChamfers(body, b, facesByName, widths, zAxis);
     if (drawn) {
       for (const x of drawn.items) {
+        const by = skipModeled ? cutByOp(x, info) : null;
         if (excluded.has(x.edge) || excluded.has(edgeId(body, x.edge))) skip("excluded by you");
+        else if (by) skip("drawn chamfer already cut by an earlier toolpath");
         else drawnItems.push(x);
       }
       for (const x of drawn.problems) { skip(x.reason); flagged.push(x); }
@@ -995,22 +1072,25 @@ async function findEdges({ minAngle = DEFAULT_MIN_ANGLE, exclude, skipHoles = fa
       }
       if (skipModeled && c.angle < MODELED_MAX_ANGLE && faces.some((f) => widths[f.name] < MODELED_MAX_WIDTH)) { skip("already chamfered or rounded on the model"); continue; }
       const item = { body, edge: e.key, kind: c.kind, angle: Math.round(c.angle), length: Math.round(e.length * 100) / 100 };
+      cands.push({ body, key: e.key, d: c.data });
       if (c.kind === "3d") pending.push({ item, cache, body, key: e.key, d: c.data });
-      else found.push(item);
+      else levelJobs.push({ item, cache, body, key: e.key, d: c.data });
     }
   }
   const mm = (x) => `${(x / 25.4).toFixed(3)}"`;
+  cornerFriends(pending, cands);
+  cornerFriends(levelJobs, cands);
   try {
     ({ t, why: toolWhy } = await chooseTool(tool, info, width, tolerance, zAxis, pending, ctx));
     if (t.autoProblem) throw new Error(t.autoProblem);
-    checkPointed(t, width); checkTool = t;
+    checkTipTool(t, width); checkTool = t;
   }
   catch (e) { check = "off: " + e.message; }
   for (const [n, j] of pending.entries()) {
     // Auto has already checked these on the chosen tool (cached), so this part is quick.
     progress(ctx, (toolWhy ? 0.95 + 0.05 * n / pending.length : 0.5 + 0.5 * n / pending.length), `Checking wavy edge ${n + 1} of ${pending.length}`);
     if (checkTool) {
-      const v = await checkEven(j.cache, j.body, j.key, j.d, checkTool, width, tolerance, zAxis);
+      const v = await checkEven(j.cache, j.body, j.key, j.d, checkTool, width, tolerance, zAxis, j.friends);
       j.item.cutWidth = v.g && v.g.width;
       if (v.why) {
         skip(REASONS[v.why]);
@@ -1024,6 +1104,25 @@ async function findEdges({ minAngle = DEFAULT_MIN_ANGLE, exclude, skipHoles = fa
       }
     } else if (j.d.bad) {
       skip("partly " + j.d.partReason); partial.push({ body: j.body, edge: j.key, reason: "partly " + j.d.partReason }); continue;
+    }
+    found.push(j.item);
+  }
+  // Level edges: the 2D Chamfer can't stay clear of a boss or wall nearby, so they are checked
+  // for clearance here (with no tool to check on, they go to the 2D Chamfer unchecked). With a
+  // ball end mill they are checked in full and cut by the Path op instead.
+  for (const [n, j] of levelJobs.entries()) {
+    if (checkTool) {
+      progress(ctx, 0.95 + 0.05 * n / levelJobs.length, `Checking clearance on level edge ${n + 1} of ${levelJobs.length}`);
+      const r = await checkLevel(j, checkTool, width, tolerance, zAxis);
+      if (r && r.why) {
+        skip(REASONS[r.why]);
+        flagged.push({ body: j.body, edge: j.key, why: r.why, reason: REASONS[r.why], at: r.at });
+        continue;
+      }
+      if (r && r.partial) {
+        j.item.partial = true;
+        partial.push({ body: j.body, edge: j.key, reason: `partly cut: ${mm(r.partial.skipped)} left out, ${r.partial.reason}`, at: r.partial.at });
+      }
     }
     found.push(j.item);
   }
@@ -1042,6 +1141,8 @@ async function findEdges({ minAngle = DEFAULT_MIN_ANGLE, exclude, skipHoles = fa
 // Tool numbers can repeat in a library, so among several matches it prefers a pointed tool,
 // then one this setup already uses, then one with a real (non-zero) number.
 const isPointed = (x) => /chamfer|spot|engrave/i.test(x.type || "");
+const isDeburrTool = (x) => /chamfer|spot|ball/i.test(x.type || "");
+const canTip = (x) => !!x && (isPointed(x) || isBall(x));
 async function pickTool(tool, info) {
   const lib = await run("cam.tools.list", {});
   const tools = lib.tools || [], inSetup = (info && info.tools) || {};
@@ -1064,13 +1165,13 @@ async function pickTool(tool, info) {
 // at the top of the cone), then the larger (stiffer) one. The search stops at the first tool
 // that cuts every edge, so the usual case costs one check. Returns { t, why }: why is the
 // reason in plain words (null when the tool was given).
-const coneReach = (t) => (t.diameter / 2) / Math.tan(((t.tipAngle || 90) / 2) * Math.PI / 180);
+const coneReach = (t) => (isBall(t) ? t.diameter / 2 : (t.diameter / 2) / Math.tan(((t.tipAngle || 90) / 2) * Math.PI / 180));
 async function chooseTool(tool, info, width, tolerance, zAxis, jobs, ctx) {
   if (tool !== undefined && tool !== null && tool !== "") return { t: await pickTool(tool, info), why: null };
   const lib = await run("cam.tools.list", {});
   const inSetup = (info && info.tools) || {};
-  const fits = (lib.tools || []).filter((x) => /chamfer|spot/i.test(x.type || "")).filter((x) => {
-    try { checkPointed(x, width); return true; } catch (_) { return false; }
+  const fits = (lib.tools || []).filter(isDeburrTool).filter((x) => {
+    try { checkTipTool(x, width); return true; } catch (_) { return false; }
   });
   if (!fits.length) {
     // Say so plainly: a fallback tool still cuts level edges, but wavy ones can't be checked.
@@ -1083,14 +1184,15 @@ async function chooseTool(tool, info, width, tolerance, zAxis, jobs, ctx) {
       : "None of the chamfer mills or spot drills in the tool library is big enough for this chamfer width";
     return { t, why: null };
   }
-  const keys = (x) => [!!inSetup[x.id], x.number > 0, coneReach(x) >= 2 * width, x.diameter || 0];
-  const WHY = ["this setup already uses it, so there is no tool change", "it has a tool number", "it suits this width better", "it is larger, so stiffer"];
+  // A pointed tool is tried before a ball end mill: it cuts level edges with a plain 2D Chamfer.
+  const keys = (x) => [isPointed(x), !!inSetup[x.id], x.number > 0, coneReach(x) >= 2 * width, x.diameter || 0];
+  const WHY = ["it has a point, so level edges get a plain chamfer toolpath", "this setup already uses it, so there is no tool change", "it has a tool number", "it suits this width better", "it is larger, so stiffer"];
   const order = (a, b) => { const ka = keys(a), kb = keys(b); for (let i = 0; i < ka.length; i++) if (ka[i] !== kb[i]) return kb[i] - ka[i]; return a.number - b.number; };
   const reasonOver = (a, b) => { const ka = keys(a), kb = keys(b); const i = ka.findIndex((v, n) => v !== kb[n]); return i < 0 ? "it has the lower tool number" : WHY[i]; };
   fits.sort(order);
   const name = (x) => `T${x.number}`;
   if (!jobs.length) {
-    const why = fits.length === 1 ? "it is the only chamfer mill or spot drill that can cut this width"
+    const why = fits.length === 1 ? "it is the only chamfer mill, spot drill or ball end mill that can cut this width"
       : `there are no wavy edges to compare tools on, and ${reasonOver(fits[0], fits[1])}`;
     return { t: fits[0], why };
   }
@@ -1099,7 +1201,7 @@ async function chooseTool(tool, info, width, tolerance, zAxis, jobs, ctx) {
     let bad = 0;
     for (const [n, j] of jobs.entries()) {
       progress(ctx, 0.5 + 0.45 * (i + n / jobs.length) / fits.length, `Trying ${name(x)} on the wavy edges (tool ${i + 1} of ${fits.length})`);
-      const v = await checkEven(j.cache, j.body, j.key, j.d, x, width, tolerance, zAxis);
+      const v = await checkEven(j.cache, j.body, j.key, j.d, x, width, tolerance, zAxis, j.friends);
       if (v.why || v.partial) bad++;
     }
     tried.push({ t: x, bad });
@@ -1116,17 +1218,17 @@ async function chooseTool(tool, info, width, tolerance, zAxis, jobs, ctx) {
   return { t: best.t, why };
 }
 
-// The tools the panel's Tool dropdown offers: every chamfer mill and spot drill in the library,
+// The tools the panel's Tool dropdown offers: every chamfer mill, spot drill and ball end mill in the library,
 // the ones this setup already uses first, each with its library description.
 physcad.commands.register({
   id: "toolChoices",
   title: "Deburr tool choices",
-  description: "The chamfer mills and spot drills in the tool library (id, number, label, inSetup), for the panel's Tool list.",
+  description: "The chamfer mills, spot drills and ball end mills in the tool library (id, number, label, inSetup), for the panel's Tool list.",
   async run() {
     const lib = await run("cam.tools.list", {});
     let inSetup = {};
     try { inSetup = (await openSetup()).tools || {}; } catch (_) { /* no setup open */ }
-    const tools = (lib.tools || []).filter((x) => /chamfer|spot/i.test(x.type || ""))
+    const tools = (lib.tools || []).filter(isDeburrTool)
       .map((x) => ({ id: x.id, number: x.number, label: `T${x.number} ${x.description || x.type || ""}`.trim(), inSetup: !!inSetup[x.id] }))
       .sort((a, b) => (b.inSetup - a.inSetup) || (a.number - b.number));
     return { tools };
@@ -1180,9 +1282,9 @@ const FIND_PARAMS = {
   skipHoles: { type: "boolean", description: "Leave out round holes whose diameter is between holeMin and holeMax" },
   holeMin: { type: "number", description: "mm, default 0" },
   holeMax: { type: "number", description: "mm, default 10; 0: no upper limit" },
-  skipModeled: { type: "boolean", description: "Leave out edges already chamfered or rounded on the model (default true)" },
+  skipModeled: { type: "boolean", description: "true (default): a chamfer drawn on the model is cut to its drawn size unless a toolpath already in the setup cuts it (a 2D Chamfer on its edges, or a spot drill or countersink on its hole wide enough), and edges next to a drawn round are left out. false: every drawn chamfer is cut, already cut or not" },
   width: { type: "number", description: "Chamfer width mm (default 0.254, i.e. 0.010 in)" },
-  tool: { type: ["number", "string"], description: "Library tool number or id (default: Auto tries each chamfer mill and spot drill that can cut the width and takes the one that cuts the most wavy edges cleanly; toolWhy says why)" },
+  tool: { type: ["number", "string"], description: "Library tool number or id (default: Auto tries each chamfer mill, spot drill and ball end mill (pointed tools first) that can cut the width and takes the one that cuts the most wavy edges cleanly; toolWhy says why)" },
   tolerance: { type: "number", description: "Percent the cut width on a wavy or sloped (3D) edge may differ from width before the edge is left out (default 20)" },
   wallClear: { type: "number", description: "mm the tool must stay from walls it isn't cutting (default 0.1016, i.e. 0.004 in): on 3D edges the shank and holder, where they can't the stretch is left out; on level edges the 2D Chamfer's side" },
 };
@@ -1254,10 +1356,15 @@ physcad.commands.register({
 // top over a straight-down wall with a 90° tool that leaves a 45° chamfer `width` wide on each
 // face. cutCheck says what it leaves anywhere else.
 function checkPointed(t, width) {
-  if (!isPointed(t)) throw new Error(`Tool ${t.number} is a ${t.type}: 3D edges need a pointed chamfer mill or spot drill`);
+  if (!isPointed(t)) throw new Error(`Tool ${t.number} is a ${t.type}: 3D edges need a pointed chamfer mill, a spot drill or a ball end mill`);
   if ((t.tipDiameter || 0) > 0.05) throw new Error(`Tool ${t.number} has a flat tip; 3D edges need one with a sharp point`);
   const reach = (t.diameter / 2) / Math.tan(((t.tipAngle || 90) / 2) * Math.PI / 180);
   if (width >= reach) throw new Error(`The width is too big for tool ${t.number}'s cone`);
+}
+// Any tool that can cut an even break: a pointed one, or a ball end mill.
+function checkTipTool(t, width) {
+  if (!isBall(t)) return checkPointed(t, width);
+  if (width >= t.diameter / 2) throw new Error(`The width is too big for tool ${t.number}'s ball`);
 }
 // The tool positions for one edge, in the shape asked of PhysCAD: { closed, tip: [[x,y,z], ...] }.
 function chainOf(d, offs, zAxis) {
@@ -1266,9 +1373,11 @@ function chainOf(d, offs, zAxis) {
 }
 // How far into the part the even-width positions are meant to cut, mm: the deepest a tip goes
 // from its edge, plus a little. The simulation calls anything deeper a gouge.
-function allowedCutOf(paths) {
+function allowedCutOf(paths, t, zAxis) {
   let most = 0;
-  for (const x of paths) for (const o of x.offs) most = Math.max(most, Math.hypot(...o));
+  const R = (t.diameter || 6) / 2;
+  // Pointed tool: how far the tip sits from the edge. Ball: how far the edge sits inside the ball.
+  for (const x of paths) for (const o of x.offs) most = Math.max(most, isBall(t) ? R - len(add(o, scale(zAxis, R))) : Math.hypot(...o));
   return Math.round((most + 0.02) * 1000) / 1000;
 }
 // One Path operation that follows the even-width tip positions. Edges with no such positions
@@ -1279,15 +1388,161 @@ function allowedCutOf(paths) {
 // round when needed; where two edges meet, the tip moves straight from one edge's last position
 // to the next one's first. A chain whose end meets its start is closed.
 const JOIN_TOL = 0.01;   // mm between two edges' ends for them to count as meeting
+// Rounded corners (Chris, 2026-12-01): where the edge turns a corner (inside one edge, or where
+// two edges are joined) the tip has two positions over the same corner point, one for each
+// side. A straight move between them cuts across the corner: a ball end mill's tip sits well
+// off to the side, so that gouged the part (0.031" on the test part). Instead the tip swings
+// round the corner point in an arc, its offset turned from one side's to the other's.
+const ARC_STEP = 5;      // degrees per point on a corner arc
+function roundCorners(c) {
+  const tip = [c.tip[0]], base = [c.base[0]], ds = [c.ds[0]];
+  const swing = (p, t1, t2, d) => {
+    const o1 = sub(t1, p), o2 = sub(t2, p), l1 = len(o1), l2 = len(o2);
+    if (!(l1 > 1e-6 && l2 > 1e-6) || len(sub(t1, t2)) < 0.02) return;
+    const u1 = scale(o1, 1 / l1), u2 = scale(o2, 1 / l2);
+    const ang = Math.acos(Math.max(-1, Math.min(1, dot(u1, u2))));
+    const n = Math.ceil(deg(ang) / ARC_STEP);
+    if (n < 2 || ang > Math.PI - 1e-3) return;
+    for (let k = 1; k < n; k++) {
+      const f = k / n, s1 = Math.sin((1 - f) * ang) / Math.sin(ang), s2 = Math.sin(f * ang) / Math.sin(ang);
+      const u = add(scale(u1, s1), scale(u2, s2));
+      tip.push(add(p, scale(u, l1 + (l2 - l1) * f)).map(r4)); base.push(p); ds.push(d);
+    }
+  };
+  const n = c.tip.length;
+  for (let i = 1; i < n; i++) {
+    const nearP = len(sub(c.base[i - 1], c.base[i])) <= JOIN_TOL;
+    if (nearP) swing(c.base[i], c.tip[i - 1], c.tip[i], c.ds[i]);
+    tip.push(c.tip[i]); base.push(c.base[i]); ds.push(c.ds[i]);
+  }
+  // A closed chain's end meets its start: round that corner too.
+  if (c.closed && n > 1 && len(sub(c.base[n - 1], c.base[0])) <= JOIN_TOL) swing(c.base[0], c.tip[n - 1], c.tip[0], c.ds[0]);
+  return { closed: c.closed, tip, base, ds, da: c.da, db: c.db };
+}
+
+// Lead-in and lead-out (Chris, 2026-12-02: "add the lead-in and lead-out for any edges the
+// plugin finds"). PhysCAD's own leads don't apply to a Path that follows plugin positions, so
+// the plugin adds them to each chain: a quarter arc of the Lead radius that comes in from the
+// side away from the part, tangent to the cut, rising by the radius as it goes out (so it
+// never runs under a face that slopes away below the edge), and the same arc going out at the
+// end. A closed loop first runs on past its start by the radius (overlap), so it blends in.
+// Each lead is checked against the part like the cut (nearFaceHits): the tool must clear every
+// face by Wall clear, apart from the edge's own two faces, which it may cut as deep as the cut.
+// One that would hit is tried at half size, then a quarter, then left out.
+const LEAD_STEPS = 9;
+function outwardAt(d, p, zAxis) {
+  let best = 0, bd = Infinity;
+  d.pts.forEach((q, i) => { const k = len(sub(q, p)); if (k < bd) { bd = k; best = i; } });
+  const v = add(d.nA[best], d.nB[best]);
+  return sub(v, scale(zAxis, dot(v, zAxis)));
+}
+// The arc: P(phi) = C + r (-o cos phi - s t sin phi), C = T + o r, phi from 90 down to 0 (in, s=1)
+// or 0 up to 90 (out, s=-1); lifted by r (1 - cos phi).
+function leadArc(T, t, o, r, zAxis, isIn) {
+  const C = add(T, scale(o, r)), pts = [];
+  for (let k = 0; k <= LEAD_STEPS; k++) {
+    const ph = (Math.PI / 2) * (isIn ? 1 - k / LEAD_STEPS : k / LEAD_STEPS);
+    const p = add(C, add(scale(o, -r * Math.cos(ph)), scale(t, (isIn ? -1 : 1) * r * Math.sin(ph))));
+    pts.push(add(p, scale(zAxis, r * (1 - Math.cos(ph)))).map(r4));
+  }
+  return pts;
+}
+// Side lead (Chris, 2026-12-02): where the arc from behind is blocked (a face just past the
+// cut's start, such as a flat top a little higher than the edge), the tool comes in straight
+// from the side away from the part instead, rising by r as it goes out, and leaves the same way.
+function sideLead(T, o, r, zAxis, isIn) {
+  const pts = [];
+  for (let k = 0; k <= LEAD_STEPS; k++) {
+    const f = isIn ? 1 - k / LEAD_STEPS : k / LEAD_STEPS;
+    pts.push(add(T, add(scale(o, r * f), scale(zAxis, r * f))).map(r4));
+  }
+  return pts;
+}
+// The way the cut runs (level, in the direction of travel) at a chain's start or end.
+function runDir(tips, fromEnd, zAxis) {
+  const n = tips.length, at = (i) => tips[fromEnd ? n - 1 - i : i];
+  for (let i = 1; i < n; i++) {
+    const v = sub(at(i), at(0)), h = sub(v, scale(zAxis, dot(v, zAxis)));
+    if (len(h) > 0.2) return unit(fromEnd ? scale(h, -1) : h);
+  }
+  return null;
+}
+async function leadFor(chain, end, sh, zAxis, r, friendsOf) {
+  const tips = chain.tip, n = tips.length, isIn = end === "in";
+  const T = isIn ? tips[0] : tips[n - 1], P = isIn ? chain.base[0] : chain.base[chain.base.length - 1];
+  const d = chain.ds ? chain.ds[isIn ? 0 : chain.ds.length - 1] : isIn ? chain.da : chain.db;
+  // t: the way the cut runs here; o: level, square to it, away from the part.
+  const t = runDir(tips, !isIn, zAxis);
+  if (!t) return null;
+  let o = sub(outwardAt(d, P, zAxis), scale(t, dot(outwardAt(d, P, zAxis), t)));
+  if (!(len(o) > 1e-6)) return null;
+  o = unit(o);
+  for (const rr of [r, r / 2, r / 4]) {
+    for (const make of [() => leadArc(T, t, o, rr, zAxis, isIn), () => sideLead(T, o, rr, zAxis, isIn)]) {
+      const arc = make();
+      const check = isIn ? arc.slice(0, -1) : arc.slice(1);   // the point on the cut itself is the cut's
+      // The same faces the cut itself may enter (its own two, and those of a cut edge it meets
+      // end to end): the lead starts or ends right where that edge's break carries on.
+      const hits = await nearFaceHits(d.body, { pts: check.map(() => P), faces: d.faces }, null, sh, check.map((q) => sub(q, P)), zAxis, friendsOf.get(d) || []);
+      if (!hits.length) return Object.assign(check, { size: rr });
+    }
+  }
+  return null;
+}
+async function addLeads(chains, t, zAxis, r, friendsOf = new Map()) {
+  if (!(r > 0)) return { chains, dropped: 0 };
+  const sh = toolShape(t);
+  let dropped = 0;
+  const out = [];
+  const withLeads = async (c0) => {
+    const c = { ...c0, tip: c0.tip.slice(), base: c0.base.slice(), ds: c0.ds && c0.ds.slice() };
+    if (c.closed && c.tip.length > 2) {
+      // Overlap: run on round the loop again for the lead radius.
+      let run = 0;
+      for (let i = 1; i < c0.tip.length && run < r; i++) {
+        run += len(sub(c0.tip[i], c0.tip[i - 1]));
+        c.tip.push(c0.tip[i]); c.base.push(c0.base[i]); if (c.ds) c.ds.push(c0.ds[i]);
+      }
+    }
+    const lin = await leadFor(c, "in", sh, zAxis, r, friendsOf), lout = await leadFor(c, "out", sh, zAxis, r, friendsOf);
+    return { c, lin, lout, score: (lin ? lin.size : 0) + (lout ? lout.size : 0) };
+  };
+  for (const c0 of chains) {
+    let best = await withLeads(c0);
+    // A closed loop can start anywhere (Chris, 2026-12-02): when a lead doesn't fit full size
+    // where it starts, try up to 12 other places round it, away from corners, and keep the best.
+    if (c0.closed && c0.ds && best.score < 2 * r - 1e-9) {
+      const near = (a, b) => len(sub(a, b)) <= JOIN_TOL;
+      let tip = c0.tip, base = c0.base, ds = c0.ds;
+      const n0 = tip.length;
+      if (n0 > 2 && near(base[n0 - 1], base[0]) && near(tip[n0 - 1], tip[0])) { tip = tip.slice(0, -1); base = base.slice(0, -1); ds = ds.slice(0, -1); }
+      const n = tip.length, tries = Math.min(12, n - 1);
+      for (let j = 1; j <= tries && best.score < 2 * r - 1e-9; j++) {
+        const k = Math.floor((j * n) / (tries + 1));
+        if (near(base[k], base[(k + n - 1) % n]) || near(base[k], base[(k + 1) % n])) continue;   // a corner
+        const rot = (a) => a.slice(k).concat(a.slice(0, k));
+        const tryIt = await withLeads({ ...c0, tip: rot(tip), base: rot(base), ds: rot(ds) });
+        if (tryIt.score > best.score + 1e-9) best = tryIt;
+      }
+    }
+    const { c, lin, lout } = best;
+    if (!lin) dropped++;
+    if (!lout) dropped++;
+    // With leads, the chain is an open run: the loop is closed by the overlap instead.
+    if (!lin && !lout) out.push({ closed: c0.closed, tip: c0.tip });   // no leads: the loop as it was
+    else out.push({ closed: false, tip: [...(lin || []), ...c.tip, ...(lout || [])] });
+  }
+  return { chains: out, dropped };
+}
 function joinChains(paths, zAxis) {
   const near = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]) <= JOIN_TOL;
   const items = [];
   for (const x of paths) {
     const offAt = offsetAlong(x.d, x.offs, zAxis), dense = x.d.dense;
-    const piece = (list) => ({ closed: false, tip: list.map((e) => add(e.p, offAt(e.arc, e.t, e.side)).map(r4)), a: list[0].p, b: list[list.length - 1].p });
+    const piece = (list) => ({ closed: false, tip: list.map((e) => add(e.p, offAt(e.arc, e.t, e.side)).map(r4)), base: list.map((e) => e.p), ds: list.map(() => x.d), a: list[0].p, b: list[list.length - 1].p, da: x.d, db: x.d });
     if (!x.runs) {
       const c = chainOf(x.d, x.offs, zAxis);
-      items.push({ closed: c.closed, tip: c.tip, a: dense[0].p, b: dense[dense.length - 1].p });
+      items.push({ closed: c.closed, tip: c.tip, base: dense.map((e) => e.p), ds: dense.map(() => x.d), a: dense[0].p, b: dense[dense.length - 1].p, da: x.d, db: x.d });
       continue;
     }
     // Partial edge: only the stretches to cut, each its own open piece.
@@ -1299,7 +1554,7 @@ function joinChains(paths, zAxis) {
   }
   const out = [];
   const open = items.filter((x) => !x.closed);
-  for (const x of items) if (x.closed) out.push({ closed: true, tip: x.tip });
+  for (const x of items) if (x.closed) out.push(roundCorners({ closed: true, tip: x.tip, base: x.base, ds: x.ds, da: x.da, db: x.db }));
   while (open.length) {
     const c = open.shift();
     let grew = true;
@@ -1307,19 +1562,20 @@ function joinChains(paths, zAxis) {
       grew = false;
       for (let i = 0; i < open.length; i++) {
         const o = open[i];
-        if (near(c.b, o.a)) { c.tip = c.tip.concat(o.tip); c.b = o.b; }
-        else if (near(c.b, o.b)) { c.tip = c.tip.concat(o.tip.slice().reverse()); c.b = o.a; }
-        else if (near(c.a, o.b)) { c.tip = o.tip.concat(c.tip); c.a = o.a; }
-        else if (near(c.a, o.a)) { c.tip = o.tip.slice().reverse().concat(c.tip); c.a = o.b; }
+        const rev = (x) => x.slice().reverse();
+        if (near(c.b, o.a)) { c.tip = c.tip.concat(o.tip); c.base = c.base.concat(o.base); c.ds = c.ds.concat(o.ds); c.b = o.b; c.db = o.db; }
+        else if (near(c.b, o.b)) { c.tip = c.tip.concat(rev(o.tip)); c.base = c.base.concat(rev(o.base)); c.ds = c.ds.concat(rev(o.ds)); c.b = o.a; c.db = o.da; }
+        else if (near(c.a, o.b)) { c.tip = o.tip.concat(c.tip); c.base = o.base.concat(c.base); c.ds = o.ds.concat(c.ds); c.a = o.a; c.da = o.da; }
+        else if (near(c.a, o.a)) { c.tip = rev(o.tip).concat(c.tip); c.base = rev(o.base).concat(c.base); c.ds = rev(o.ds).concat(c.ds); c.a = o.b; c.da = o.db; }
         else continue;
         open.splice(i, 1); grew = true; break;
       }
     }
-    out.push({ closed: near(c.a, c.b), tip: c.tip });
+    out.push(roundCorners({ closed: near(c.a, c.b), tip: c.tip, base: c.base, ds: c.ds, da: c.da, db: c.db }));
   }
   return out;
 }
-async function makePathOps(setupId, edges, t, width, passes, zAxis) {
+async function makePathOps(setupId, edges, t, width, passes, zAxis, moves) {
   const out = [];
   const even = [], oneDepth = [];
   for (const e of edges) {
@@ -1329,17 +1585,19 @@ async function makePathOps(setupId, edges, t, width, passes, zAxis) {
   if (even.length) {
     const name = await nextName(setupId, "Deburr 3D");
     const paths = even.map((j) => j.x);
+    const leads = await addLeads(joinChains(paths, zAxis), t, zAxis, moves.lead, new Map(paths.map((x) => [x.d, x.friends || []])));
     const fields = {
       name, tool: t.id || t.number,
-      points: joinChains(paths, zAxis),
+      points: leads.chains.map((c) => ({ closed: c.closed, tip: c.tip })),
       source: even.map((j) => ({ body: j.e.body, edge: j.e.edge })),
-      allowedCut: allowedCutOf(paths),
+      allowedCut: allowedCutOf(paths, t, zAxis),
+      ...moves.path,
     };
-    out.push({ op: await run("cam.op.trace", { fields }), name, edgeCount: even.length, even: true });
+    out.push({ op: await run("cam.op.trace", { fields }), name, edgeCount: even.length, even: true, leadsLeftOut: leads.dropped });
   }
   if (oneDepth.length) {
     const name = await nextName(setupId, "Deburr 3D");
-    const fields = { name, tool: t.id || t.number, geometry: { edges: oneDepth.map((j) => ({ body: j.e.body, edge: j.e.edge })) }, heights: { bottomOffset: -width } };
+    const fields = { name, tool: t.id || t.number, geometry: { edges: oneDepth.map((j) => ({ body: j.e.body, edge: j.e.edge })) }, heights: { bottomOffset: -width }, ...moves.path };
     if (passes > 1) fields.stepdown = width / passes;
     out.push({ op: await run("cam.op.trace", { fields }), name, edgeCount: oneDepth.length, even: false });
   }
@@ -1362,6 +1620,7 @@ async function deburr(a, ctx, mustPick) {
 }
 async function deburrWork(a, ctx, mustPick) {
   const { width = DEFAULT_WIDTH, tolerance = DEFAULT_TOL, passes = 1, tool, wallClear = DEFAULT_CLEAR } = a;
+  const moves = movesOf(a);
   if (!(width > 0)) throw new Error("The chamfer width must be more than 0");
   if (!(tolerance > 0)) throw new Error("The tolerance must be more than 0");
   if (!(wallClear >= 0)) throw new Error("The wall clearance can't be negative");
@@ -1375,7 +1634,7 @@ async function deburrWork(a, ctx, mustPick) {
   let edges, flagged, skipped = {}, partial = [], chosen = null, toolWhy = null;
   if (picks.length) {
     edges = []; flagged = [];
-    const pending = [];
+    const pending = [], levelJobs = [], cands = [];
     const bodies = {}, sigs = {};
     for (const [pickNo, p] of picks.entries()) {
       progress(ctx, 0.5 * pickNo / picks.length, `Checking edge ${pickNo + 1} of ${picks.length}`);
@@ -1390,17 +1649,28 @@ async function deburrWork(a, ctx, mustPick) {
       let c = cache.classify.get(`${e.key} 0`);
       if (!c) { c = await classifyEdge(p.body, e, zAxis, 0); cache.classify.set(`${e.key} 0`, c); }
       const item = { ...p, kind: c.ok ? c.kind : "3d" };
+      if (c.ok) cands.push({ body: p.body, key: e.key, d: c.data });
       if (!c.ok) flagged.push({ ...p, why: "shape", reason: c.reason });
       else if (c.kind === "3d") pending.push({ item, cache, body: p.body, key: e.key, d: c.data });
+      else if (c.kind === "level") levelJobs.push({ item, cache, body: p.body, key: e.key, d: c.data });
       edges.push(item);
     }
     if (!edges.length) throw new Error("None of the picked edges are on the part.");
+    cornerFriends(pending, cands);
+    cornerFriends(levelJobs, cands);
     ({ t: chosen, why: toolWhy } = await chooseTool(tool, info, width, tolerance, zAxis, pending, ctx));
-    if (isPointed(chosen)) for (const j of pending) {
-      const v = await checkEven(j.cache, j.body, j.key, j.d, chosen, width, tolerance, zAxis);
+    if (canTip(chosen)) for (const j of pending) {
+      const v = await checkEven(j.cache, j.body, j.key, j.d, chosen, width, tolerance, zAxis, j.friends);
       j.item.cutWidth = v.g && v.g.width;
       if (v.why) flagged.push({ body: j.body, edge: j.key, why: v.why, reason: REASONS[v.why], cutWidth: j.item.cutWidth, at: v.at });
       else if (v.partial) flagged.push({ body: j.body, edge: j.key, why: "partial", reason: `partly cut: ${(v.partial.skipped / 25.4).toFixed(3)}" left out, ${v.partial.reason}`, cutWidth: j.item.cutWidth, at: v.partial.at });
+    }
+    // Picked level edges: one the tool can't clear anywhere is still cut (it was picked) and
+    // listed; one it clears in stretches is cut on those stretches only, by the Path op.
+    if (canTip(chosen)) for (const j of levelJobs) {
+      const r = await checkLevel(j, chosen, width, tolerance, zAxis);
+      if (r && r.why) flagged.push({ body: j.body, edge: j.key, why: r.why, reason: REASONS[r.why], at: r.at });
+      else if (r && r.partial) flagged.push({ body: j.body, edge: j.key, why: "partial", reason: `partly cut: ${(r.partial.skipped / 25.4).toFixed(3)}" left out, ${r.partial.reason}`, at: r.partial.at });
     }
   } else {
     const r = await findEdges(findArgs(a), ctx);
@@ -1417,7 +1687,7 @@ async function deburrWork(a, ctx, mustPick) {
   const drawnCh = edges.filter((e) => e.kind === "chamfer");
   const t = chosen || await pickTool(tool, info);
   if (wavy.length && chosen && chosen.autoProblem) throw new Error(chosen.autoProblem);
-  if (wavy.length) checkPointed(t, width);
+  if (wavy.length) checkTipTool(t, width);
   const ops = [];
   // Remember each toolpath the moment it exists, so Remove last deburr can take it away even if
   // a later step fails.
@@ -1426,18 +1696,18 @@ async function deburrWork(a, ctx, mustPick) {
   if (level.length) {
     const name = await nextName(info.setup.id);
     const op = await run("cam.op.chamfer", {
-      fields: { name, tool: t.id || t.number, geometry: { edges: level.map((e) => ({ body: e.body, edge: e.edge })) }, chamferWidth: width, chamferPasses: passes, ...(wallClear > 0 ? { chamferWallClear: wallClear } : {}) },
+      fields: { name, tool: t.id || t.number, geometry: { edges: level.map((e) => ({ body: e.body, edge: e.edge })) }, chamferWidth: width, chamferPasses: passes, ...(wallClear > 0 ? { chamferWallClear: wallClear } : {}), ...moves.chamfer },
     });
     made({ op, name, edgeCount: level.length });
   }
-  if (wavy.length) for (const o of await makePathOps(info.setup.id, wavy, t, width, passes, zAxis)) made(o);
+  if (wavy.length) for (const o of await makePathOps(info.setup.id, wavy, t, width, passes, zAxis, moves)) made(o);
   // Drawn chamfers (Skip chamfered off): one 2D Chamfer per drawn size, cut to that size.
   const bySize = new Map();
   for (const e of drawnCh) { const k = e.width.toFixed(3); if (!bySize.has(k)) bySize.set(k, []); bySize.get(k).push(e); }
   for (const [k, list] of bySize) {
     const name = await nextName(info.setup.id, "Chamfer");
     const op = await run("cam.op.chamfer", {
-      fields: { name, tool: t.id || t.number, geometry: { edges: list.map((e) => ({ body: e.body, edge: e.edge })) }, chamferWidth: Number(k), chamferWidthAuto: false, chamferPasses: passes, ...(wallClear > 0 ? { chamferWallClear: wallClear } : {}) },
+      fields: { name, tool: t.id || t.number, geometry: { edges: list.map((e) => ({ body: e.body, edge: e.edge })) }, chamferWidth: Number(k), chamferWidthAuto: false, chamferPasses: passes, ...(wallClear > 0 ? { chamferWallClear: wallClear } : {}), ...moves.chamfer },
     });
     made({ op, name, edgeCount: list.length });
   }
@@ -1452,19 +1722,37 @@ async function deburrWork(a, ctx, mustPick) {
     if (picks.length) await rememberProblems(flagged, info.setup.id, sigs);
     const names = ops.map((o) => `${o.name} (${o.edgeCount} edges)`).join(" and ");
     const left = !flagged.length ? "" : picks.length ? ` ${flagged.length} picked edges have a problem.` : ` ${flagged.length} edges left out.`;
-    const rough = standIn ? ` ${ops.filter((o) => o.even === false).map((o) => o.name).join(", ")} cuts picked edges the tool can't follow evenly at one depth, so their break is uneven.` : "";
+    const noLead = ops.reduce((n, o) => n + (o.leadsLeftOut || 0), 0);
+    const leadNote = noLead ? ` ${noLead} lead-ins or lead-outs were left out because there was no room for them.` : "";
+    const rough = leadNote + (standIn ?` ${ops.filter((o) => o.even === false).map((o) => o.name).join(", ")} cuts picked edges the tool can't follow evenly at one depth, so their break is uneven.` : "");
     await physcad.ui.toast(`Made ${names} with ${toolLabel(t)}.${toolWhy ? ` Tool chosen because ${toolWhy}.` : ""}${rough}${left} Check it in simulation before cutting.`, flagged.length || standIn ? "info" : "success");
   } catch (_) { /* the message is optional; the toolpaths are made */ }
   const doc = await docInfo();
   return { ops, mode: picks.length ? "picked" : "all", standIn, edgeCount: edges.length, edges, units: doc.units || "mm", width, tool: toolLabel(t), toolWhy, skipped, flagged, partial };
 }
 const PICK_PARAM = { type: "array", items: { type: "object", properties: { body: { type: "string" }, edge: { type: "string" } }, required: ["body", "edge"] }, description: "Deburr these edges, [{body, edge}], in place of the ones picked in the view" };
-const MAKE_PARAMS = { passes: { type: "integer" }, wallClear: FIND_PARAMS.wallClear, edges: PICK_PARAM };
+// Entry and exit moves (Chris, 2026-12-01): entry plunge|ramp and rampAngle are PhysCAD's own,
+// on every toolpath. leadRadius (a quarter arc into and out of each cut): PhysCAD's on the 2D
+// Chamfers; on the Path the plugin builds the leads itself (addLeads).
+const MOVE_PARAMS = {
+  entry: { type: "string", enum: ["plunge", "ramp"], description: "How the tool goes down into each cut: plunge (straight down, default) or ramp (down along the cut at rampAngle)" },
+  rampAngle: { type: "number", description: "Degrees, with entry ramp (default 5)" },
+  leadRadius: { type: "number", description: "mm: a quarter arc into and out of each cut, from the side away from the part, and on a closed loop an overlap of the same length (default 0.762, i.e. 0.030 in; 0: none). A lead that would hit the part is made smaller or left out" },
+};
+const DEFAULT_LEAD = 0.762;   // mm (0.030")
+function movesOf({ entry = "plunge", rampAngle = 5, leadRadius = DEFAULT_LEAD } = {}) {
+  if (entry !== "plunge" && entry !== "ramp") throw new Error("Entry must be plunge or ramp");
+  if (!(rampAngle > 0 && rampAngle <= 45)) throw new Error("The ramp angle must be more than 0 and at most 45 degrees");
+  if (!(leadRadius >= 0)) throw new Error("The lead radius can't be negative");
+  const both = entry === "ramp" ? { entry, rampAngle } : { entry };
+  return { path: both, chamfer: { ...both, leadRadius }, lead: leadRadius };
+}
+const MAKE_PARAMS = { passes: { type: "integer" }, wallClear: FIND_PARAMS.wallClear, edges: PICK_PARAM, ...MOVE_PARAMS };
 
 physcad.commands.register({
   id: "createDeburr",
   title: "Create deburr toolpath",
-  description: "Make the deburr toolpaths: on the edges picked in the view when there are any (every picked edge is cut, and the ones with a problem are listed in flagged), else on every edge findEdges finds. One 2D Chamfer operation for the level edges and one Path operation for the wavy or sloped (3D) ones. standIn true: the Path operation runs at one depth for now and cuts an uneven break (see findEdges). width: chamfer width mm (default 0.254, i.e. 0.010 in). passes: 1-10 (default 1). tool: library tool number or id.",
+  description: "Make the deburr toolpaths: on the edges picked in the view when there are any (every picked edge is cut, and the ones with a problem are listed in flagged), else on every edge findEdges finds. One 2D Chamfer operation for the level edges and one Path operation for the wavy or sloped (3D) ones (with a ball end mill, level edges go to the Path too, and drawn chamfers are problem edges). entry, rampAngle, leadRadius: the toolpaths' entry and exit moves. standIn true: the Path operation runs at one depth for now and cuts an uneven break (see findEdges). width: chamfer width mm (default 0.254, i.e. 0.010 in). passes: 1-10 (default 1). tool: library tool number or id.",
   params: { type: "object", properties: { ...FIND_PARAMS, ...MAKE_PARAMS }, additionalProperties: false },
   async run(a = {}, ctx) { return deburr(a, ctx, false); },
 });
@@ -1478,10 +1766,6 @@ physcad.commands.register({
 });
 
 // Developer checks (not in the panel): where the tip must be along an edge for an even break.
-function checkTipTool(t, width) {
-  if (!isBall(t)) return checkPointed(t, width);
-  if (width >= t.diameter / 2) throw new Error(`The width is too big for tool ${t.number}'s ball`);
-}
 async function solveEdge({ body, edge, width = DEFAULT_WIDTH, tool, flank = 0 }) {
   if (!(width > 0)) throw new Error("The width must be more than 0");
   if (!(flank >= 0)) throw new Error("The flank shift can't be negative");
