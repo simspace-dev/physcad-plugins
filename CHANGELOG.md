@@ -1,5 +1,11 @@
 # Changelog
 
+## 3d-deburr 0.6.9 (2026-12-02)
+
+The README now lists everything the plugin does, every setting with its default value, and every button, so a new user can see at a glance what it offers without opening the panel. No change to how the plugin works.
+
+- README: "Using it" replaced by three lists: What it does, Settings (with defaults) and Buttons.
+
 ## 3d-deburr 0.6.8 (2026-12-02)
 
 The plugin can now deburr with a ball end mill as well as a chamfer mill or spot drill. A ball end mill is the usual tool for deburring wavy 3-D parts, because its round tip cuts the same in every direction. Ball end mills appear in the Tool list and are tried by Auto after the pointed tools. Where the tool goes round a sharp corner, it now swings round the corner in a smooth arc instead of cutting straight across it, which removed two small gouges a ball end mill left on the test part.
